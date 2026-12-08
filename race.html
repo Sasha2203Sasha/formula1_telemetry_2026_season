@@ -11,6 +11,11 @@
         .deg-table th, .deg-table td { padding: 6px 10px; border-bottom: 1px solid #333; text-align: left; }
         .tyre { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
         h2 { margin-top: 2.5rem; }
+        .chip { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border: 1px solid #444;
+                border-radius: 14px; background: #222; color: #ddd; cursor: pointer; font-family: monospace; user-select: none; }
+        .chip input { margin: 0; }
+        .chip.on { border-color: var(--c, #00e5ff); color: #fff; }
+        .ideal-chip { border-color: #fff; }
     </style>
 </head>
 
@@ -29,19 +34,32 @@
             Загрузка данных...
         </div>
 
-        <div style="margin-bottom: 1.5rem; display: flex; gap: 1rem; flex-wrap: wrap;">
+        <div style="margin-bottom: 1rem; display: flex; gap: 1rem; flex-wrap: wrap; align-items: center;">
             <label>Driver:
                 <select id="driver-select" style="padding: 5px; background: #333; color: white;"></select>
             </label>
             <label>Session:
                 <select id="session-select" style="padding: 5px; background: #333; color: white;"></select>
             </label>
+            <label class="chip ideal-chip">
+                <input type="checkbox" id="ideal-toggle" checked> ⭐ Ideal lap
+            </label>
+        </div>
+
+        <div style="margin-bottom: 1.5rem;">
+            <div style="color: #aaa; margin-bottom: 6px;">Compare with:</div>
+            <div id="compare-list" style="display: flex; flex-wrap: wrap; gap: 6px;"></div>
         </div>
 
         <!-- Телеметрия быстрого круга -->
-        <div id="chart-speed" class="chart-container" style="height: 350px;"></div>
-        <div id="chart-throttle" class="chart-container" style="height: 250px;"></div>
-        <div id="chart-gear" class="chart-container" style="height: 250px;"></div>
+        <h2 style="margin-top: 0;">📈 Fastest lap telemetry</h2>
+        <div id="lap-table"></div>
+        <div id="chart-speed" class="chart-container" style="height: 380px;"></div>
+        <div id="chart-delta" class="chart-container" style="height: 260px;"></div>
+        <div id="chart-throttle" class="chart-container" style="height: 240px;"></div>
+        <div id="chart-brake" class="chart-container" style="height: 200px;"></div>
+        <div id="chart-gear" class="chart-container" style="height: 240px;"></div>
+        <div id="chart-minisectors" class="chart-container" style="height: 160px;"></div>
 
         <!-- Деградация шин -->
         <h2>🛞 Tyre degradation (Race)</h2>
@@ -118,8 +136,11 @@
                 driverSelect.appendChild(opt);
             });
 
-            driverSelect.addEventListener("change", () => { fillSessions(); drawTelemetry(); drawDegradation(); });
+            buildCompareList(drivers);
+
+            driverSelect.addEventListener("change", () => { fillSessions(); buildCompareList(drivers); drawTelemetry(); drawDegradation(); });
             sessionSelect.addEventListener("change", drawTelemetry);
+            document.getElementById("ideal-toggle").addEventListener("change", drawTelemetry);
 
             fillSessions();
             drawTelemetry();
@@ -141,27 +162,204 @@
             if (sessions.includes(previous)) sessionSelect.value = previous;
         }
 
-        // ── Телеметрия быстрого круга ──
+        // ── Сравнение пилотов ──
+        const PALETTE = ["#00e5ff", "#ff4fd8", "#39ff14", "#ffb000", "#9d7bff", "#ff5a36", "#4da3ff", "#c6ff00"];
+        const IDEAL_COLOR = "#ffd700";
+        let compared = new Set();   // кого сравниваем с основным пилотом
+
+        // Кнопки-флажки со всеми пилотами (кроме основного)
+        function buildCompareList(drivers) {
+            const box = document.getElementById("compare-list");
+            compared.delete(driverSelect.value);
+            box.innerHTML = "";
+            drivers.filter(n => n !== driverSelect.value).forEach(num => {
+                const label = document.createElement("label");
+                label.className = "chip" + (compared.has(num) ? " on" : "");
+                label.innerHTML = `<input type="checkbox" ${compared.has(num) ? "checked" : ""}> ${driverLabel(num)}`;
+                label.querySelector("input").addEventListener("change", e => {
+                    if (e.target.checked) compared.add(num); else compared.delete(num);
+                    label.classList.toggle("on", e.target.checked);
+                    drawTelemetry();
+                });
+                box.appendChild(label);
+            });
+        }
+
+        // Основной пилот + выбранные для сравнения, каждому свой цвет
+        function selectedDrivers() {
+            const list = [driverSelect.value, ...[...compared].sort((a, b) => Number(a) - Number(b))];
+            return list.map((num, i) => ({ num, color: PALETTE[i % PALETTE.length] }));
+        }
+
+        // ── Пересчёт кругов на общую сетку дистанции ──
+        const GRID_STEP = 5;        // метров между точками
+        const MINISECTORS = 25;     // на сколько кусков делим круг для идеального круга
+        const sessionCache = {};
+
+        // Значение канала в точке x (линейная интерполяция)
+        function interp(xs, ys, x) {
+            let lo = 0, hi = xs.length - 1;
+            if (x <= xs[0]) return ys[0];
+            if (x >= xs[hi]) return ys[hi];
+            while (hi - lo > 1) {
+                const mid = (lo + hi) >> 1;
+                if (xs[mid] <= x) lo = mid; else hi = mid;
+            }
+            const t = (x - xs[lo]) / (xs[hi] - xs[lo] || 1);
+            return ys[lo] + (ys[hi] - ys[lo]) * t;
+        }
+
+        // Круг одного пилота на общей сетке + накопленное время
+        function resample(d, grid) {
+            const speed = grid.map(x => Math.max(interp(d.distance, d.speed, x), 1));
+            const throttle = grid.map(x => interp(d.distance, d.throttle, x));
+            const brake = grid.map(x => (interp(d.distance, d.brake.map(Number), x) >= 0.5 ? 1 : 0));
+            const gear = grid.map(x => Math.round(interp(d.distance, d.gear, x)));
+            // время: на каждом отрезке dt = dx / v (скорость из км/ч в м/с)
+            const time = [0];
+            for (let i = 1; i < grid.length; i++) {
+                const v = (speed[i] + speed[i - 1]) / 2 / 3.6;
+                time.push(time[i - 1] + (grid[i] - grid[i - 1]) / v);
+            }
+            return { speed, throttle, brake, gear, time };
+        }
+
+        // Для сессии: общая сетка, круги всех пилотов и идеальный круг
+        function getSession(sess) {
+            if (sessionCache[sess]) return sessionCache[sess];
+
+            const nums = Object.keys(raceData).filter(n => raceData[n][sess]?.distance?.length > 10);
+            // общая длина — по самому короткому кругу, чтобы у всех были данные
+            const lapLen = Math.min(...nums.map(n => raceData[n][sess].distance.at(-1)));
+            const grid = [];
+            for (let x = 0; x <= lapLen; x += GRID_STEP) grid.push(x);
+
+            const laps = {};
+            nums.forEach(n => { laps[n] = resample(raceData[n][sess], grid); });
+
+            // Идеальный круг: в каждом минисекторе берём самого быстрого пилота
+            const perSector = Math.ceil(grid.length / MINISECTORS);
+            const ideal = { speed: [], throttle: [], brake: [], gear: [], owner: [], sectors: [] };
+            for (let s = 0; s < MINISECTORS; s++) {
+                const a = s * perSector, b = Math.min((s + 1) * perSector, grid.length - 1);
+                if (a >= b) break;
+                let best = null, bestTime = Infinity;
+                nums.forEach(n => {
+                    const t = laps[n].time[b] - laps[n].time[a];
+                    if (t < bestTime) { bestTime = t; best = n; }
+                });
+                ideal.sectors.push({ from: grid[a], to: grid[b], owner: best, time: bestTime });
+                const end = s === MINISECTORS - 1 || b === grid.length - 1 ? b + 1 : b;
+                for (let i = a; i < end; i++) {
+                    ["speed", "throttle", "brake", "gear"].forEach(k => ideal[k].push(laps[best][k][i]));
+                    ideal.owner.push(best);
+                }
+            }
+            // накопленное время идеального круга (сумма лучших минисекторов)
+            ideal.time = [0];
+            for (let i = 1; i < grid.length; i++) {
+                const v = (ideal.speed[i] + ideal.speed[i - 1]) / 2 / 3.6;
+                ideal.time.push(ideal.time[i - 1] + (grid[i] - grid[i - 1]) / v);
+            }
+
+            return (sessionCache[sess] = { grid, laps, ideal });
+        }
+
+        function fmtTime(sec) {
+            const m = Math.floor(sec / 60);
+            return `${m}:${(sec - m * 60).toFixed(3).padStart(6, "0")}`;
+        }
+
+        // ── Телеметрия: все выбранные пилоты + идеальный круг ──
         function drawTelemetry() {
-            const d = raceData[driverSelect.value]?.[sessionSelect.value];
-            if (!d) return;
+            const sess = sessionSelect.value;
+            if (!raceData[driverSelect.value]?.[sess]) return;
 
-            const who = `${driverLabel(driverSelect.value)} · ${SESSION_NAMES[sessionSelect.value] || sessionSelect.value} · fastest lap`;
+            const { grid, laps, ideal } = getSession(sess);
+            const showIdeal = document.getElementById("ideal-toggle").checked;
+            const sel = selectedDrivers().filter(d => laps[d.num]);
+            const sessName = SESSION_NAMES[sess] || sess;
 
-            Plotly.newPlot("chart-speed", [{
-                x: d.distance, y: d.speed, type: "scatter", mode: "lines",
-                line: { color: "#00e5ff" }, name: "Speed"
-            }], { ...baseLayout, title: { text: `Speed (km/h) — ${who}` } }, { responsive: true });
+            // Линии для графика канала key
+            const lines = (key, opts = {}) => {
+                const t = sel.map(d => ({
+                    x: grid, y: laps[d.num][key], type: "scatter", mode: "lines",
+                    name: driverLabel(d.num), line: { color: d.color, width: 1.6, ...(opts.line || {}) }
+                }));
+                if (showIdeal) t.push({
+                    x: grid, y: ideal[key], type: "scatter", mode: "lines", name: "⭐ Ideal",
+                    line: { color: IDEAL_COLOR, width: 2, dash: "dot", ...(opts.line || {}) }
+                });
+                return t;
+            };
+            const layout = (title, extra = {}) => ({ ...baseLayout, title: { text: title }, hovermode: "x unified", ...extra });
+            const cfg = { responsive: true };
 
-            Plotly.newPlot("chart-throttle", [
-                { x: d.distance, y: d.throttle, type: "scatter", mode: "lines", line: { color: "#39ff14" }, name: "Throttle %" },
-                { x: d.distance, y: d.brake.map(b => (b ? 100 : 0)), type: "scatter", mode: "lines", line: { color: "#ff3b3b" }, name: "Brake" }
-            ], { ...baseLayout, title: { text: "Throttle / Brake" } }, { responsive: true });
+            Plotly.newPlot("chart-speed", lines("speed"), layout(`Speed (km/h) — ${sessName}, fastest lap`), cfg);
+            Plotly.newPlot("chart-throttle", lines("throttle"), layout("Throttle (%)"), cfg);
+            Plotly.newPlot("chart-brake", lines("brake", { line: { shape: "hv" } }),
+                layout("Brake (on / off)", { yaxis: { gridcolor: "#333", tickvals: [0, 1], ticktext: ["off", "on"] } }), cfg);
+            Plotly.newPlot("chart-gear", lines("gear", { line: { shape: "hv" } }), layout("Gear"), cfg);
 
-            Plotly.newPlot("chart-gear", [{
-                x: d.distance, y: d.gear, type: "scatter", mode: "lines",
-                line: { color: "#ffcc00", shape: "hv" }, name: "Gear"
-            }], { ...baseLayout, title: { text: "Gear" } }, { responsive: true });
+            // Дельта: насколько пилот отстаёт по ходу круга (от идеала или от основного пилота)
+            const refTime = showIdeal ? ideal.time : laps[driverSelect.value].time;
+            const refName = showIdeal ? "ideal lap" : driverLabel(driverSelect.value);
+            const deltaTraces = sel
+                .filter(d => showIdeal || d.num !== driverSelect.value)
+                .map(d => ({
+                    x: grid, y: laps[d.num].time.map((t, i) => t - refTime[i]), type: "scatter", mode: "lines",
+                    name: driverLabel(d.num), line: { color: d.color, width: 1.6 }
+                }));
+            if (deltaTraces.length) {
+                Plotly.newPlot("chart-delta", deltaTraces, layout(`Time delta to ${refName} (s, above 0 = slower)`, {
+                    yaxis: { gridcolor: "#333", zeroline: true, zerolinecolor: "#888" }
+                }), cfg);
+            } else {
+                Plotly.purge("chart-delta");
+                document.getElementById("chart-delta").innerHTML =
+                    "<p style='color:#aaa; padding: 1rem;'>Выбери пилотов для сравнения или включи ⭐ Ideal lap, чтобы увидеть разницу во времени.</p>";
+            }
+
+            // Минисекторы: чей кусок трассы попал в идеальный круг
+            if (showIdeal) {
+                const owners = [...new Set(ideal.sectors.map(s => s.owner))];
+                const colorOf = n => sel.find(d => d.num === n)?.color || "#555";
+                Plotly.newPlot("chart-minisectors", owners.map(n => {
+                    const secs = ideal.sectors.filter(s => s.owner === n);
+                    return {
+                        type: "bar", orientation: "h", name: driverLabel(n),
+                        y: secs.map(() => "Ideal"), x: secs.map(s => s.to - s.from), base: secs.map(s => s.from),
+                        marker: { color: colorOf(n), line: { color: "#111", width: 1 } },
+                        text: secs.map(() => driverLabel(n).split(" ").pop()), textposition: "inside",
+                        hovertemplate: `${driverLabel(n)}<br>%{base:.0f}–%{customdata:.0f} m<extra></extra>`,
+                        customdata: secs.map(s => s.to)
+                    };
+                }), layout("Who owns each minisector of the ideal lap (grey = not in comparison)", {
+                    barmode: "overlay", hovermode: "closest", showlegend: false,
+                    yaxis: { type: "category", showticklabels: false, gridcolor: "#333" },
+                    xaxis: { title: { text: "Distance (m)" }, gridcolor: "#333", range: [0, grid.at(-1)] },
+                    margin: { t: 40, r: 20, b: 50, l: 60 }
+                }), cfg);
+            } else {
+                Plotly.purge("chart-minisectors");
+                document.getElementById("chart-minisectors").innerHTML = "";
+            }
+
+            // Таблица времён (посчитано по телеметрии на общей дистанции — примерно)
+            const idealT = ideal.time.at(-1);
+            const rows = sel.map(d => {
+                const t = laps[d.num].time.at(-1);
+                return `<tr><td><span class="tyre" style="background:${d.color}"></span>${driverLabel(d.num)}</td>
+                        <td>${fmtTime(t)}</td><td>+${(t - idealT).toFixed(3)} s</td></tr>`;
+            }).join("");
+            document.getElementById("lap-table").innerHTML = `
+                <table class="deg-table" style="margin-bottom: 1rem;">
+                    <tr><th>Driver</th><th>Lap time*</th><th>Gap to ideal</th></tr>
+                    ${rows}
+                    ${showIdeal ? `<tr><td><span class="tyre" style="background:${IDEAL_COLOR}"></span><b>⭐ Ideal lap</b></td>
+                        <td><b>${fmtTime(idealT)}</b></td><td>best of ${MINISECTORS} minisectors</td></tr>` : ""}
+                </table>
+                <div style="color:#777; font-size: 12px;">* Время посчитано из скорости на общей длине круга — примерно, может отличаться от официального на десятые.</div>`;
         }
 
         // ── Деградация выбранного пилота ──
