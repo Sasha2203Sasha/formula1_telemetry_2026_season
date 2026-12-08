@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>F1 Telemetry Portal 2026</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="races.js"></script>
+</head>
+
+<body>
+    <nav>
+        <div class="nav-container">
+            <a href="index.html" class="logo">🏎️ F1 Telemetry Portal</a>
+        </div>
+    </nav>
+
+    <section>
+        <h1>📅 2026 Grand Prix</h1>
+        <p style="color: var(--text-secondary); margin-bottom: 2rem;">
+            Select a Grand Prix to view telemetry for any of the 22 drivers.
+        </p>
+        <div id="race-list" class="grid-2"></div>
+    </section>
+
+    <footer>Data: tif1 (CDN) · 2026 Season</footer>
+
+    <script>
+        document.addEventListener("DOMContentLoaded", () => {
+            const container = document.getElementById("race-list");
+
+            if (typeof raceList === "undefined") {
+                container.innerHTML = "<p style='color: #ff0000;'>Error: races.js not loaded or empty.</p>";
+                return;
+            }
+
+            if (raceList.length === 0) {
+                container.innerHTML = "<p style='color: #ff0000;'>No Grand Prix found in races.js.</p>";
+                return;
+            }
+
+            raceList.forEach(race => {
+                const card = document.createElement("div");
+                card.className = "chart-container";
+                card.innerHTML = `
+                <h3>${race.name}</h3>
+                <p class="chart-description">Telemetry for Qualifying & Race sessions.</p>
+                <a href="race.html?gp=${race.slug}" style="color: var(--neon-cyan); text-decoration: none;">
+                    Open Telemetry →
+                </a>
+            `;
+                container.appendChild(card);
+            });
+        });
+    </script>
+</body>
+
+</html>

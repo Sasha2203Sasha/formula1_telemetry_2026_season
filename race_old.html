@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Race Telemetry</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+</head>
+
+<body>
+    <nav>
+        <div class="nav-container">
+            <a href="index.html" class="logo">🏎️ F1 Telemetry Portal</a>
+        </div>
+    </nav>
+
+    <section>
+        <h1 id="race-title">Loading...</h1>
+
+        <!-- Блок отладки -->
+        <div id="debug-info" style="background: #222; padding: 10px; margin-bottom: 20px; border: 1px solid #ff0000; color: #fff; font-family: monospace; font-size: 16px;">
+            1. Страница загружена. Ждём загрузки all_data.js...
+        </div>
+
+        <div style="margin-bottom: 1.5rem;">
+            <label for="driver-select">Driver:</label>
+            <select id="driver-select" style="padding: 5px; background: #333; color: white;"></select>
+        </div>
+    </section>
+
+    <script>
+        const debugDiv = document.getElementById("debug-info");
+
+        // Шаг 1: Проверяем, что скрипт вообще начал работу
+        debugDiv.innerHTML = "2. Скрипт работает. Пытаемся загрузить all_data.js...";
+
+        // Шаг 2: Создаём тег script для загрузки файла данных
+        const script = document.createElement("script");
+        script.src = "all_data.js";
+
+        // Шаг 3: Если файл загрузился успешно
+        script.onload = () => {
+            debugDiv.innerHTML = "3. Файл all_data.js загружен! Проверяем переменную...";
+
+            if (typeof allRaceData === "undefined") {
+                debugDiv.innerHTML = "❌ ОШИБКА: Файл загружен, но переменная allRaceData отсутствует. Файл пустой или в нём ошибка.";
+                return;
+            }
+
+            // Получаем название Гран-при из URL
+            const params = new URLSearchParams(window.location.search);
+            const gpSlug = params.get("gp") || "Barcelona";
+            document.getElementById("race-title").textContent = `🏁 ${gpSlug}`;
+
+            const raceData = allRaceData[gpSlug];
+
+            if (!raceData) {
+                const available = Object.keys(allRaceData).join(", ");
+                debugDiv.innerHTML = `❌ ОШИБКА: В файле нет данных для "${gpSlug}".<br><br>Доступные в файле: <b>${available}</b>`;
+                return;
+            }
+
+            // Если всё ок, выводим список пилотов
+            const drivers = Object.keys(raceData);
+            debugDiv.innerHTML = `✅ УСПЕХ! Найдено пилотов: ${drivers.length}.`;
+
+            const select = document.getElementById("driver-select");
+            drivers.forEach(code => {
+                const opt = document.createElement("option");
+                opt.value = code;
+                opt.textContent = code;
+                select.appendChild(opt);
+            });
+        };
+
+        // Шаг 4: Если файл не найден (ошибка 404)
+        script.onerror = () => {
+            debugDiv.innerHTML = "❌ ОШИБКА: Не удалось загрузить all_data.js (файл не найден в папке).";
+        };
+
+        document.head.appendChild(script);
+    </script>
+</body>
+
+</html>

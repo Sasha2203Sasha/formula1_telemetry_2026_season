@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Race Telemetry</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="plotly.min.js"></script>
+    <style>
+        .deg-table { width: 100%; border-collapse: collapse; margin-top: 1rem; font-family: monospace; }
+        .deg-table th, .deg-table td { padding: 6px 10px; border-bottom: 1px solid #333; text-align: left; }
+        .tyre { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+        h2 { margin-top: 2.5rem; }
+    </style>
+</head>
+
+<body>
+    <nav>
+        <div class="nav-container">
+            <a href="index.html" class="logo">🏎️ F1 Telemetry Portal</a>
+        </div>
+    </nav>
+
+    <section>
+        <h1 id="race-title">Loading...</h1>
+
+        <!-- Блок статуса -->
+        <div id="debug-info" style="background: #222; padding: 10px; margin-bottom: 20px; border: 1px solid #444; color: #fff; font-family: monospace; font-size: 16px;">
+            Загрузка данных...
+        </div>
+
+        <div style="margin-bottom: 1.5rem; display: flex; gap: 1rem; flex-wrap: wrap;">
+            <label>Driver:
+                <select id="driver-select" style="padding: 5px; background: #333; color: white;"></select>
+            </label>
+            <label>Session:
+                <select id="session-select" style="padding: 5px; background: #333; color: white;"></select>
+            </label>
+        </div>
+
+        <!-- Телеметрия быстрого круга -->
+        <div id="chart-speed" class="chart-container" style="height: 350px;"></div>
+        <div id="chart-throttle" class="chart-container" style="height: 250px;"></div>
+        <div id="chart-gear" class="chart-container" style="height: 250px;"></div>
+
+        <!-- Деградация шин -->
+        <h2>🛞 Tyre degradation (Race)</h2>
+        <div id="deg-status" style="color: #aaa; font-family: monospace;"></div>
+        <div id="chart-deg" class="chart-container" style="height: 400px;"></div>
+        <div id="deg-table"></div>
+        <div id="chart-deg-all" class="chart-container" style="height: 500px;"></div>
+    </section>
+
+    <script>
+        const debugDiv = document.getElementById("debug-info");
+        const driverSelect = document.getElementById("driver-select");
+        const sessionSelect = document.getElementById("session-select");
+
+        // Название Гран-при берём из адреса: race.html?gp=Monaco
+        const gpSlug = new URLSearchParams(window.location.search).get("gp") || "Barcelona";
+        document.getElementById("race-title").textContent = `🏁 ${gpSlug.replace(/_/g, " ")} Grand Prix`;
+
+        const SESSION_NAMES = { Q: "Qualifying", R: "Race" };
+        const TYRE_COLORS = { SOFT: "#ff3b3b", MEDIUM: "#ffd400", HARD: "#f0f0f0", INTERMEDIATE: "#39b54a", WET: "#2f7cff" };
+
+        // Общие настройки графиков (тёмная тема)
+        const baseLayout = {
+            paper_bgcolor: "rgba(0,0,0,0)",
+            plot_bgcolor: "rgba(0,0,0,0)",
+            font: { color: "#ddd" },
+            margin: { t: 40, r: 20, b: 50, l: 60 },
+            xaxis: { title: { text: "Distance (m)" }, gridcolor: "#333" },
+            yaxis: { gridcolor: "#333" }
+        };
+
+        // Загружает файл <script> и сообщает, получилось ли
+        function loadScript(src) {
+            return new Promise(resolve => {
+                const s = document.createElement("script");
+                s.src = src;
+                s.onload = () => resolve(true);
+                s.onerror = () => resolve(false);
+                document.head.appendChild(s);
+            });
+        }
+
+        // Подпись пилота: "#63 RUS", если знаем аббревиатуру
+        function driverLabel(num) {
+            const abbr = (typeof degData !== "undefined" && degData.info?.[num]?.abbr) || "";
+            return abbr ? `#${num} ${abbr}` : `#${num}`;
+        }
+
+        (async () => {
+            const okMain = await loadScript(`data/${gpSlug}.js`);
+            await loadScript(`data/${gpSlug}_deg.js`);  // необязательный файл
+
+            if (typeof Plotly === "undefined") {
+                debugDiv.innerHTML = "❌ Не загрузилась библиотека графиков plotly.min.js — проверь, что файл лежит рядом с race.html.";
+                return;
+            }
+
+            if (!okMain || typeof raceData === "undefined") {
+                debugDiv.innerHTML = `❌ Не найден файл data/${gpSlug}.js — для этого Гран-при данных нет.`;
+                return;
+            }
+
+            const drivers = Object.keys(raceData).sort((a, b) => Number(a) - Number(b));
+            if (drivers.length === 0) {
+                debugDiv.innerHTML = `❌ В файле data/${gpSlug}.js нет пилотов.`;
+                return;
+            }
+            debugDiv.innerHTML = `✅ Найдено пилотов: ${drivers.length}`;
+
+            drivers.forEach(code => {
+                const opt = document.createElement("option");
+                opt.value = code;
+                opt.textContent = driverLabel(code);
+                driverSelect.appendChild(opt);
+            });
+
+            driverSelect.addEventListener("change", () => { fillSessions(); drawTelemetry(); drawDegradation(); });
+            sessionSelect.addEventListener("change", drawTelemetry);
+
+            fillSessions();
+            drawTelemetry();
+            drawDegradation();
+            drawDegradationAll();
+        })();
+
+        // Заполняем список сессий (Q / R), которые есть у выбранного пилота
+        function fillSessions() {
+            const sessions = Object.keys(raceData[driverSelect.value] || {});
+            const previous = sessionSelect.value;
+            sessionSelect.innerHTML = "";
+            sessions.forEach(s => {
+                const opt = document.createElement("option");
+                opt.value = s;
+                opt.textContent = SESSION_NAMES[s] || s;
+                sessionSelect.appendChild(opt);
+            });
+            if (sessions.includes(previous)) sessionSelect.value = previous;
+        }
+
+        // ── Телеметрия быстрого круга ──
+        function drawTelemetry() {
+            const d = raceData[driverSelect.value]?.[sessionSelect.value];
+            if (!d) return;
+
+            const who = `${driverLabel(driverSelect.value)} · ${SESSION_NAMES[sessionSelect.value] || sessionSelect.value} · fastest lap`;
+
+            Plotly.newPlot("chart-speed", [{
+                x: d.distance, y: d.speed, type: "scatter", mode: "lines",
+                line: { color: "#00e5ff" }, name: "Speed"
+            }], { ...baseLayout, title: { text: `Speed (km/h) — ${who}` } }, { responsive: true });
+
+            Plotly.newPlot("chart-throttle", [
+                { x: d.distance, y: d.throttle, type: "scatter", mode: "lines", line: { color: "#39ff14" }, name: "Throttle %" },
+                { x: d.distance, y: d.brake.map(b => (b ? 100 : 0)), type: "scatter", mode: "lines", line: { color: "#ff3b3b" }, name: "Brake" }
+            ], { ...baseLayout, title: { text: "Throttle / Brake" } }, { responsive: true });
+
+            Plotly.newPlot("chart-gear", [{
+                x: d.distance, y: d.gear, type: "scatter", mode: "lines",
+                line: { color: "#ffcc00", shape: "hv" }, name: "Gear"
+            }], { ...baseLayout, title: { text: "Gear" } }, { responsive: true });
+        }
+
+        // ── Деградация выбранного пилота ──
+        function drawDegradation() {
+            const status = document.getElementById("deg-status");
+            const tableDiv = document.getElementById("deg-table");
+
+            if (typeof degData === "undefined") {
+                status.textContent = `Нет файла data/${gpSlug}_deg.js — запусти update_degradation.py.`;
+                return;
+            }
+
+            const num = driverSelect.value;
+            const laps = degData.laps[num];
+            const stints = degData.stints[num] || [];
+            const fuel = degData.fuel || 0;
+
+            if (!laps || laps.length === 0) {
+                status.textContent = `Для ${driverLabel(num)} нет чистых гоночных кругов.`;
+                Plotly.purge("chart-deg");
+                tableDiv.innerHTML = "";
+                return;
+            }
+            status.textContent = "";
+
+            // Точки: по одной серии на каждый отрезок (стинт)
+            const traces = [];
+            const byStint = {};
+            laps.forEach(([lap, tyreLife, time, compound, stint]) => {
+                const key = `${stint}|${compound}`;
+                if (!byStint[key]) byStint[key] = { x: [], y: [], text: [], compound, stint };
+                byStint[key].x.push(tyreLife);
+                byStint[key].y.push(time + fuel * (lap - 1));   // время с поправкой на топливо
+                byStint[key].text.push(`Lap ${lap}<br>Raw: ${time.toFixed(3)} s`);
+            });
+
+            Object.values(byStint).forEach(s => {
+                traces.push({
+                    x: s.x, y: s.y, text: s.text, type: "scatter", mode: "markers",
+                    name: `Stint ${s.stint} · ${s.compound}`,
+                    marker: { color: TYRE_COLORS[s.compound] || "#aaa", size: 7, opacity: 0.8 },
+                    hovertemplate: "Tyre age %{x}<br>%{y:.3f} s<br>%{text}<extra></extra>"
+                });
+            });
+
+            // Линии тренда
+            stints.forEach(st => {
+                const xs = [st.tyreFrom, st.tyreTo];
+                traces.push({
+                    x: xs, y: xs.map(x => st.intercept + st.slope * x),
+                    type: "scatter", mode: "lines", showlegend: false, hoverinfo: "skip",
+                    line: { color: TYRE_COLORS[st.compound] || "#aaa", dash: "dash", width: 2 }
+                });
+            });
+
+            Plotly.newPlot("chart-deg", traces, {
+                ...baseLayout,
+                title: { text: `Lap time vs tyre age — ${driverLabel(num)} (fuel-corrected)` },
+                xaxis: { title: { text: "Tyre age (laps)" }, gridcolor: "#333" },
+                yaxis: { title: { text: "Lap time (s)" }, gridcolor: "#333" }
+            }, { responsive: true });
+
+            // Таблица по стинтам
+            if (stints.length === 0) {
+                tableDiv.innerHTML = "<p style='color:#aaa'>Слишком мало кругов в стинтах, чтобы посчитать тренд.</p>";
+                return;
+            }
+            tableDiv.innerHTML = `
+                <table class="deg-table">
+                    <tr><th>Stint</th><th>Tyre</th><th>Laps</th><th>Race laps</th><th>Degradation</th></tr>
+                    ${stints.map(st => `
+                        <tr>
+                            <td>${st.stint ?? "-"}</td>
+                            <td><span class="tyre" style="background:${TYRE_COLORS[st.compound] || "#aaa"}"></span>${st.compound}</td>
+                            <td>${st.laps}</td>
+                            <td>${st.fromLap}–${st.toLap}</td>
+                            <td><b>${st.slope >= 0 ? "+" : ""}${st.slope.toFixed(3)} s/lap</b></td>
+                        </tr>`).join("")}
+                </table>`;
+        }
+
+        // ── Сравнение всех пилотов ──
+        function drawDegradationAll() {
+            if (typeof degData === "undefined") return;
+
+            // Средняя деградация пилота: взвешиваем стинты по числу кругов
+            const rows = Object.entries(degData.stints)
+                .map(([num, stints]) => {
+                    const total = stints.reduce((s, st) => s + st.laps, 0);
+                    if (total === 0) return null;
+                    const avg = stints.reduce((s, st) => s + st.slope * st.laps, 0) / total;
+                    return { num, avg, color: degData.info?.[num]?.color || "#00e5ff", team: degData.info?.[num]?.team || "" };
+                })
+                .filter(Boolean)
+                .sort((a, b) => a.avg - b.avg);
+
+            if (rows.length === 0) return;
+
+            Plotly.newPlot("chart-deg-all", [{
+                x: rows.map(r => r.avg),
+                y: rows.map(r => driverLabel(r.num)),
+                text: rows.map(r => r.team),
+                type: "bar", orientation: "h",
+                marker: { color: rows.map(r => r.color) },
+                hovertemplate: "%{y} (%{text})<br>%{x:.3f} s/lap<extra></extra>"
+            }], {
+                ...baseLayout,
+                title: { text: "Average tyre degradation — all drivers (lower is better)" },
+                xaxis: { title: { text: "Seconds lost per lap of tyre age" }, gridcolor: "#333" },
+                yaxis: { gridcolor: "#333", autorange: "reversed" },
+                margin: { t: 40, r: 20, b: 50, l: 90 }
+            }, { responsive: true });
+        }
+    </script>
+</body>
+
+</html>
